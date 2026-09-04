@@ -4309,6 +4309,36 @@ long frame_channel_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned 
         state->flags |= 1U;
         fcd->streaming_flags |= 1;
 
+        /* Drain stale MSCA output FIFO entries and reset slot bookkeeping
+         * BEFORE streaming goes live.  Entries pushed by a previous
+         * session's QBUFs but never consumed (the output engine was
+         * stopped) still sit in the FIFO; without this, the new session's
+         * first pops return those old addresses.  They cannot match this
+         * session's ACTIVE slots, so under strict single-producer delivery
+         * they surface as -EAGAIN misses that delay first delivery —
+         * discard them here instead. */
+        if (ourISPdev && ourISPdev->core_regs) {
+            void __iomem *msca = ourISPdev->core_regs + ((u32)channel << 8);
+            int flushed = 0;
+
+            while (flushed < 16 && (readl(msca + 0x997c) & 1) == 0) {
+                readl(msca + 0x9974);   /* pop and discard stale entry */
+                flushed++;
+            }
+            if (flushed)
+                pr_info("Channel %d: discarded %d stale MSCA FIFO entries at stream-on\n",
+                        channel, flushed);
+        }
+        {
+            unsigned long oem_flags;
+            int bi;
+
+            spin_lock_irqsave(&fcd->oem_buf_lock, oem_flags);
+            for (bi = 0; bi < fcd->oem_buf_count && bi < 64; bi++)
+                fcd->oem_bufs[bi].state = TX_ISP_FRAME_SLOT_FREE;
+            spin_unlock_irqrestore(&fcd->oem_buf_lock, oem_flags);
+        }
+
         /* Reset frame signaling BEFORE setting streaming=true.
          * The ISR's frame_chan_event path gates on state->streaming,
          * so init_completion must finish before the ISR can race with
