@@ -723,8 +723,14 @@ int ispvic_frame_channel_s_stream(struct tx_isp_vic_device *vic_dev, int enable)
 static void *raw_pipe_global[6];
 
 /* vic_raw_pipe_dqbuf — raw_pipe[1] callback matching OEM priv_dqbuf signature.
- * Called from vic_mdma_irq_function when processing != 0 (streaming path).
- * Delivers frame completion to all streaming frame channels.
+ *
+ * NOT called anymore: frame completion is signalled exclusively by the MSCA
+ * output FIFO drain in the ISP core ISR (tx_isp_core.c).  This relay used to
+ * forward VIC MDMA input-ring completions into the frame channels — those
+ * slots are never QBUF'd into the channel and complete before ISP output
+ * exists, which made half of all frame-done events synthetic (black frames +
+ * phys-match misses).  Retained, like the raw_pipe[1] slot pipo init still
+ * populates, so the OEM callback layout survives for future input-side work.
  */
 static int vic_raw_pipe_dqbuf(void *handle, void *buffer)
 {
@@ -882,8 +888,6 @@ int vic_mdma_irq_function(struct tx_isp_vic_device *vic_dev, int channel)
 		{
 			u32 current_dma_addr = vic_base ? readl(vic_base + 0x380) : 0;
 			struct vic_buffer_entry *done_buf;
-			int (*dqbuf_fn)(void *, void *);
-			void *dqbuf_arg;
 			int i;
 
 			/* OEM: pop from done_head */
@@ -898,11 +902,21 @@ int vic_mdma_irq_function(struct tx_isp_vic_device *vic_dev, int channel)
 			list_del(&done_buf->list);
 			vic_dev->active_buffer_count--;
 
-			/* OEM: deliver via raw_pipe[1](raw_pipe[5], buffer) */
-			dqbuf_fn = (int (*)(void *, void *))raw_pipe_global[1];
-			dqbuf_arg = raw_pipe_global[5];
-			if (dqbuf_fn)
-				dqbuf_fn(dqbuf_arg, done_buf);
+			/*
+			 * Frame completion is signalled ONLY by the MSCA output
+			 * FIFO drain in the ISP core ISR: those pops return the
+			 * physical address of a buffer that was actually QBUF'd
+			 * into this channel and has fully written NV12 output.
+			 *
+			 * The former raw_pipe[1] (vic_raw_pipe_dqbuf) relay is
+			 * intentionally NOT called here. It fired on VIC MDMA
+			 * input IRQs, forwarding VIC-side ring addresses that
+			 * were never QBUF'd into the frame channel (guaranteed
+			 * oem_bufs miss in frame_chan_event) and that reach the
+			 * relay before MSCA has written output (early DONE =
+			 * encoder reads zeroed planes -> black frames).
+			 * Half of all completions were synthetic.
+			 */
 
 			/* OEM: move to free_head */
 			list_add_tail(&done_buf->list, &vic_dev->free_head);
@@ -925,8 +939,8 @@ int vic_mdma_irq_function(struct tx_isp_vic_device *vic_dev, int channel)
 					list_del(&extra->list);
 					vic_dev->active_buffer_count--;
 
-					if (dqbuf_fn)
-						dqbuf_fn(dqbuf_arg, extra);
+					/* Synthetic completion intentionally
+					 * removed — see comment above. */
 
 					list_add_tail(&extra->list, &vic_dev->free_head);
 
