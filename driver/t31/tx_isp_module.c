@@ -3571,14 +3571,22 @@ void __iomem *tx_isp_get_vic_primary_regs(void)
 }
 EXPORT_SYMBOL(tx_isp_get_vic_primary_regs);
 
-/* Real hardware frame completion detection - SDK compatible */
+/* Real hardware frame completion detection - SDK compatible
+ *
+ * Historically this "completed" frames by fabricating frame_ready wakes via
+ * frame_channel_wakeup_waiters(); its last caller, the VIC relay, was removed
+ * by the previous commit, and no completion may be synthesized here — DONE
+ * states come exclusively from the MSCA FIFO drain in the core ISR, and
+ * DQBUF trusts only slots that path marked.  Left as a wake-only poke for
+ * any external SDK users; in-tree frame delivery never goes through it.
+ */
 void tx_isp_hardware_frame_done_handler(struct tx_isp_dev *isp_dev, int channel)
 {
     if (!isp_dev || channel < 0 || channel >= num_channels)
         return;
 
-    /* Wake up frame waiters with real hardware completion */
-    frame_channel_wakeup_waiters(&frame_channels[channel]);
+    /* Poke waiters only — no synthetic completion. */
+    wake_up_interruptible(&frame_channels[channel].state.frame_wait);
 }
 EXPORT_SYMBOL(tx_isp_hardware_frame_done_handler);
 
@@ -4157,15 +4165,13 @@ long frame_channel_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned 
         if (!state->streaming)
             return -EINVAL;
 
-        /* Consume one frame-ready signal */
-        atomic_dec_if_positive(&state->frame_ready_count);
-
+        /* Frame-ready count is consumed only after a slot is actually
+         * delivered below; a completion with no deliverable slot re-waits. */
         {
             struct frame_buffer *tracked = NULL;
             u32 delivered_seq = 0;
             struct timeval delivered_ts;
             u32 delivered_idx = 0;
-            u32 done_phys = state->last_done_phys;
             int match_found = 0;
             unsigned long oem_flags;
             int bi;
@@ -4184,35 +4190,29 @@ long frame_channel_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned 
                     delivered_idx = bi;
                     delivered_seq = fcd->oem_bufs[bi].done_sequence;
                     delivered_ts = fcd->oem_bufs[bi].done_timestamp;
-                    done_phys = fcd->oem_bufs[bi].phys_addr;
                     match_found = 1;
                 }
             }
             spin_unlock_irqrestore(&fcd->oem_buf_lock, oem_flags);
 
-            /* Match completed buffer by Y physical address from FIFO pop.
-             * The OEM matches buffers this way — the rotating index was
-             * returning wrong buffers causing corrupted/stale frame data. */
-            if (!match_found && done_phys) {
-                int bc = state->buffer_count ? state->buffer_count : 3;
-                for (bi = 0; bi < bc; bi++) {
-                    struct frame_buffer *tb = frame_channel_get_tracked_buffer(fcd, bi);
-                    if (tb && (tb->m.userptr & ~0xfff) == (done_phys & ~0xfff)) {
-                        delivered_idx = bi;
-                        delivered_seq = state->sequence;
-                        fill_timeval_mono(&delivered_ts);
-                        match_found = 1;
-                        break;
-                    }
-                }
-            }
+            /* No fallbacks by design: a completion event whose address does
+             * not phys-match an ACTIVE oem_bufs[] slot is not deliverable.
+             * MMAP buffers carry userptr=0 (dead userptr match), and a
+             * rotating delivered_seq % buffer_count guess returns whichever
+             * buffer is next rather than the one just DMA'd — the exact
+             * stale/blank-frame corruption this path was written to avoid.
+             * Dropping the event (DQBUF re-waits) turns a bookkeeping bug
+             * into a visible miss instead of silent corruption. */
             if (!match_found) {
-                delivered_seq = state->sequence;
-                delivered_idx = delivered_seq %
-                    (state->buffer_count ? state->buffer_count : 3);
-                fill_timeval_mono(&delivered_ts);
+                /* Nothing deliverable (no DONE slot). Keep the ready credit
+                 * and let DQBUF re-wait — credit is consumed only here,
+                 * after a real delivery, so a spurious wakeup can never
+                 * starve a legitimate frame of its wakeup. */
+                return -EAGAIN;
             }
 
+            /* A slot is actually being delivered: consume the ready signal. */
+            atomic_dec_if_positive(&state->frame_ready_count);
 
             /* Look up the tracked buffer from QBUF to get correct userptr */
             tracked = frame_channel_get_tracked_buffer(fcd, delivered_idx);
@@ -4260,8 +4260,11 @@ long frame_channel_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned 
                 (unsigned long)((buffer.memory == V4L2_MEMORY_USERPTR) ? buffer.m.userptr : 0),
                 buffer.length);
 
-        /* Reset OEM buffer state to FREE for re-use */
-        if (buffer.index < 64 && fcd) {
+        /* Reset the delivered OEM slot to FREE for re-use.  Gated on
+         * match_found: only a slot whose completion phys-matched is
+         * recycled, so a bogus/missed event can never free an in-flight
+         * buffer (the premature-FREE race that skewed last_done_phys). */
+        if (match_found && buffer.index < 64 && fcd) {
             unsigned long oem_flags;
             spin_lock_irqsave(&fcd->oem_buf_lock, oem_flags);
             fcd->oem_bufs[buffer.index].state = TX_ISP_FRAME_SLOT_FREE;
