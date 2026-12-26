@@ -21082,6 +21082,15 @@ int32_t tisp_netlink_event_set_cb(t21_net_event_cb event_cb)
 /* WHOLE_DRIVER_CANDIDATE fn_000000000000d4cc origin=fragment_seed original=tisp_netlink_init */
 int32_t tisp_netlink_init(void)
 {
+	/* Keep the existing kernel socket across userspace ISP sessions:
+	 * the socket lives for the module's lifetime and tisp_netlink_exit()
+	 * is the only owner of the release path. Creating a second socket
+	 * here would fail (protocol 23 still registered), leak the original
+	 * via the NULL overwrite below, and dump-stack through isp_printf.
+	 */
+	if (nlsk)
+		return 0;
+
 	nlsk = private_netlink_kernel_create(private_get_init_net(), 23, &nlcfg);
 	if (!nlsk) {
 		isp_printf(2, "%s,%d: netlink_kernel_create error\n",
